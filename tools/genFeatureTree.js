@@ -5,396 +5,218 @@ const { promisify } = require("node:util");
 
 const execFileAsync = promisify(execFile);
 
-const ROOT_PATH = path.resolve(__dirname, "..");
-const BASE_PATH = path.join(ROOT_PATH, "src");
-const PROJECT_PATH = path.join(ROOT_PATH, "default.project.json");
-const SOURCEMAP_PATH = path.join(ROOT_PATH, "sourcemap.json");
+const ROOT = path.resolve(__dirname, "..");
+const SRC = path.join(ROOT, "src");
+const PROJECT_FILE = path.join(ROOT, "default.project.json");
+const SOURCEMAP_FILE = path.join(ROOT, "sourcemap.json");
 
-const BLACKLISTED_DIRS = new Set([path.resolve(BASE_PATH, "startup")]);
-const NON_SERVER_NAMES = new Set(["servertime"]);
 const PROJECT_NAME = "genfeaturetree";
+const SERVER = "ServerScriptService";
+const SHARED = "ReplicatedStorage";
 
-function toPascalCase(value) {
-  if (value.toLowerCase() === "ui") return "UI";
-  return value.charAt(0).toUpperCase() + value.slice(1);
-}
+const IGNORED_ROOT_DIRS = new Set(["startup"]);
+const NON_SERVER_NAMES = ["servertime"];
+const SUFFIXED_NAMES = new Set(["server", "client", "utils", "types"]);
 
-function toPosix(value) {
-  return value.split(path.sep).join("/");
-}
+const pascal = (s) => s.toLowerCase() === "ui" ? "UI" : s.charAt(0).toUpperCase() + s.slice(1);
+const findKey = (obj, name) => Object.keys(obj).find((k) => k.toLowerCase() === name.toLowerCase());
+const mountKey = (target, folder) => [target, ...folder].join("/").toLowerCase();
 
-function isWithin(parent, child) {
-  const relative = path.relative(parent, child);
-  return (
-    relative === "" ||
-    (!relative.startsWith(`..${path.sep}`) &&
-    relative !== ".." &&
-    !path.isAbsolute(relative))
-  );
-}
+function describe(parts) {
+  const filename = parts.at(-1).slice(0, -".luau".length);
+  const lower = filename.toLowerCase();
+  const folder = parts.slice(0, -1).map(pascal);
+  const parent = folder.at(-1) ?? "";
 
-function getRelativePath(filepath) {
-  return toPosix(path.relative(ROOT_PATH, filepath));
-}
-
-function getScriptInfo(filepath) {
-  const relative = path.relative(BASE_PATH, filepath);
-  const parts = relative.split(path.sep);
-  const filename = path.basename(filepath, ".luau");
-  const lowerName = filename.toLowerCase();
-
-  const isInit = lowerName === "init" || lowerName.startsWith("init.");
-  const isServer = lowerName.includes("server") &&
-  ![...NON_SERVER_NAMES].some((name) => lowerName.includes(name));
-
-  const folderName = parts.length > 1
-    ? toPascalCase(parts[parts.length - 2])
-    : "";
+  const isInit = lower === "init" || lower.startsWith("init.");
+  const isServer =
+    lower.includes("server") &&
+    !NON_SERVER_NAMES.some((n) => lower.includes(n));
 
   let name = filename;
   let runContext;
 
   if (isInit) {
-    name = folderName || PROJECT_NAME;
-    if (lowerName.endsWith(".server")) {
-      runContext = "Server";
-    } else if (lowerName.endsWith(".client")) {
-      runContext = "Client";
-    }
-  } else if (
-    ["server", "client", "utils", "types"].includes(lowerName)
-  ) {
-    name = folderName + toPascalCase(filename);
+    name = parent || PROJECT_NAME;
+    if (lower.endsWith(".server")) runContext = "Server";
+    else if (lower.endsWith(".client")) runContext = "Client";
+  } else if (SUFFIXED_NAMES.has(lower)) {
+    name = parent + pascal(filename);
   }
 
-  const folder = parts.slice(0, -1).map(toPascalCase);
-
   return {
-    filepath,
-    relative,
-    filename,
-    lowerName,
+    relative: parts.join("/"),
     isInit,
-    isServer,
-    runContext,
-    target: isServer ? "ServerScriptService" : "ReplicatedStorage",
     folder,
     name,
-    file: getRelativePath(
-      isInit ? path.dirname(filepath) : filepath
-    ),
-    directory: path.dirname(filepath),
+    runContext,
+    target: isServer ? SERVER : SHARED,
+    file: ["src", ...(isInit ? parts.slice(0, -1) : parts)].join("/"),
   };
 }
 
-async function walkLuauFiles(directory) {
-  const results = [];
-  const pending = [directory];
+async function scan() {
+  const entries = await fs.readdir(SRC, { recursive: true });
 
-  while (pending.length > 0) {
-    const current = pending.pop();
-
-    if (BLACKLISTED_DIRS.has(path.resolve(current))) {
-      continue;
-    }
-
-    const entries = await fs.readdir(current, {
-      withFileTypes: true,
-    });
-
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-
-    for (const entry of entries) {
-      const filepath = path.join(current, entry.name);
-
-      if (entry.isDirectory()) {
-        pending.push(filepath);
-      } else if (
-        entry.isFile() &&
-        entry.name.endsWith(".luau")
-      ) {
-        results.push(getScriptInfo(filepath));
-      }
-    }
-  }
-
-  results.sort((a, b) =>
-    toPosix(a.relative).localeCompare(toPosix(b.relative))
-  );
-
-  return results;
+  return entries
+    .map((entry) => entry.split(path.sep))
+    .filter(
+      (parts) =>
+        parts.at(-1).endsWith(".luau") &&
+        !(parts.length > 1 && IGNORED_ROOT_DIRS.has(parts[0]))
+    )
+    .map(describe)
+    .sort((a, b) => a.relative.localeCompare(b.relative));
 }
 
-function createTree() {
+function createProject() {
   return {
     emitLegacyScripts: false,
     name: PROJECT_NAME,
     tree: {
       $className: "DataModel",
-
       ReplicatedStorage: {
         Source: {
           $className: "Folder",
           Features: { $className: "Folder" },
-          Modules: { $className: "Folder" },
+          Core: { $className: "Folder" },
+          Game: { $className: "Folder" },
           Client: { $path: "src/startup/Client.client.luau" },
         },
         Packages: { $path: "Packages" },
       },
-
       ServerScriptService: {
         Features: { $className: "Folder" },
         Server: { $path: "src/startup/Server.server.luau" },
+        Packages: { $path: "ServerPackages" },
       },
     },
   };
 }
 
-function getOrCreateFolder(root, folderParts) {
-  let current = root;
+function insert(root, folders, name, entry, source) {
+  let node = root;
 
-  for (const part of folderParts) {
-    const key = part.toLowerCase();
-
-    if (!current.__folderIndex) {
-      Object.defineProperty(current, "__folderIndex", {
-        value: new Map(),
-        enumerable: false,
-      });
-
-      for (const existing of Object.keys(current)) {
-        current.__folderIndex.set(existing.toLowerCase(), existing);
-      }
+  for (const part of folders) {
+    let key = findKey(node, part);
+    if (!key) {
+      key = part;
+      node[key] = { $className: "Folder" };
     }
-
-    let actualKey = current.__folderIndex.get(key);
-
-    if (actualKey === undefined) {
-      actualKey = part;
-      current[actualKey] = { $className: "Folder" };
-      current.__folderIndex.set(key, actualKey);
-    }
-
-    current = current[actualKey];
+    node = node[key];
   }
 
-  return current;
-}
-
-function makeEntry(info) {
-  const entry = { $path: info.file };
-
-  if (info.runContext) {
-    entry.$properties = { RunContext: info.runContext };
+  const existing = findKey(node, name);
+  if (existing) {
+    throw new Error(
+      `Project-tree name collision: "${name}"\n` +
+        `  at ${source}\n` +
+        `  conflicts with "${existing}"`
+    );
   }
 
-  return entry;
+  node[name] = entry;
 }
 
-function getMountedInitDirectories(files) {
-  const initDirectories = new Map();
+function buildProject(files) {
+  const project = createProject();
+  const roots = {
+    [SHARED]: project.tree.ReplicatedStorage.Source,
+    [SERVER]: project.tree.ServerScriptService,
+  };
 
-  for (const info of files) {
-    if (!info.isInit) continue;
+  const inits = files.filter((f) => f.isInit);
+  const mounted = new Map();
 
-    const key = [
-      info.target,
-      ...info.folder.map((part) => part.toLowerCase()),
-    ].join("/");
-
-    const previous = initDirectories.get(key);
-
+  for (const f of inits) {
+    const key = mountKey(f.target, f.folder);
+    const previous = mounted.get(key);
     if (previous) {
       throw new Error(
         `Multiple init scripts mount the same folder:\n` +
-        `  ${previous.relative}\n` +
-        `  ${info.relative}`
+          `  ${previous.relative}\n` +
+          `  ${f.relative}`
       );
     }
-
-    initDirectories.set(key, info);
+    mounted.set(key, f);
   }
 
-  return initDirectories;
-}
-
-function isInsideMountedDirectory(info, initDirectories) {
-  let current = path.dirname(info.filepath);
-
-  while (isWithin(BASE_PATH, current)) {
-    const relative = path.relative(BASE_PATH, current);
-    const parts = relative === ""
-      ? []
-      : relative.split(path.sep).map(toPascalCase);
-
-    const key = [
-      info.target,
-      ...parts.map((part) => part.toLowerCase()),
-    ].join("/");
-
-    if (initDirectories.has(key)) {
-      return true;
+  const isMounted = (f) => {
+    for (let i = f.folder.length; i >= 0; i--) {
+      if (mounted.has(mountKey(f.target, f.folder.slice(0, i)))) return true;
     }
+    return false;
+  };
 
-    if (current === BASE_PATH) break;
+  const ordered = [
+    ...inits,
+    ...files.filter((f) => !f.isInit && !isMounted(f)),
+  ];
 
-    const parent = path.dirname(current);
-    if (parent === current) break;
-    current = parent;
-  }
+  for (const f of ordered) {
+    const entry = { $path: f.file };
+    if (f.runContext) entry.$properties = { RunContext: f.runContext };
 
-  return false;
-}
-
-function insertEntry(root, folder, name, entry, sourcePath) {
-  const parent = getOrCreateFolder(root, folder);
-  const existingKey = Object.keys(parent).find(
-    (key) => key.toLowerCase() === name.toLowerCase()
-  );
-
-  if (existingKey !== undefined) {
-    throw new Error(
-      `Project-tree name collision: "${name}"\n` +
-      `  at ${sourcePath}\n` +
-      `  conflicts with "${existingKey}"`
-    );
-  }
-
-  parent[name] = entry;
-}
-
-function buildProjectTree(files) {
-  const project = createTree();
-  const sharedRoot = project.tree.ReplicatedStorage.Source;
-  const serverRoot = project.tree.ServerScriptService;
-  const initDirectories = getMountedInitDirectories(files);
-
-  for (const info of files) {
-    if (!info.isInit) continue;
-
-    const root = info.target === "ServerScriptService"
-      ? serverRoot
-      : sharedRoot;
-
-    insertEntry(
-      root,
-      info.folder.slice(0, -1),
-      info.name,
-      makeEntry(info),
-      info.relative
-    );
-  }
-
-  for (const info of files) {
-    if (info.isInit) continue;
-    if (isInsideMountedDirectory(info, initDirectories)) continue;
-
-    const root = info.target === "ServerScriptService"
-      ? serverRoot
-      : sharedRoot;
-
-    insertEntry(
-      root,
-      info.folder,
-      info.name,
-      makeEntry(info),
-      info.relative
+    insert(
+      roots[f.target],
+      f.isInit ? f.folder.slice(0, -1) : f.folder,
+      f.name,
+      entry,
+      f.relative
     );
   }
 
   return project;
 }
 
-async function writeIfChanged(filepath, contents) {
-  let previous;
+async function writeIfChanged(file, text) {
+  const previous = await fs.readFile(file, "utf8").catch(() => null);
+  if (previous === text) return false;
 
+  const tmp = `${file}.${process.pid}.tmp`;
   try {
-    previous = await fs.readFile(filepath, "utf8");
+    await fs.writeFile(tmp, text);
+    await fs.rename(tmp, file);
   } catch (error) {
-    if (error.code !== "ENOENT") throw error;
-  }
-
-  if (previous === contents) {
-    return false;
-  }
-
-  await fs.mkdir(path.dirname(filepath), { recursive: true });
-
-  const temporaryPath =
-    `${filepath}.${process.pid}.${Date.now()}.tmp`;
-
-  try {
-    await fs.writeFile(temporaryPath, contents, "utf8");
-    await fs.rename(temporaryPath, filepath);
-  } catch (error) {
-    await fs.rm(temporaryPath, { force: true }).catch(() => {});
+    await fs.rm(tmp, { force: true }).catch(() => {});
     throw error;
   }
-
   return true;
 }
 
-async function generateSourcemap() {
-  const rojoExecutable = process.env.ROJO_BIN || "rojo";
+const exists = (file) => fs.access(file).then(() => true, () => false);
 
+async function generateSourcemap() {
   try {
     await execFileAsync(
-      rojoExecutable,
-      [
-        "sourcemap",
-        "default.project.json",
-        "--output",
-        "sourcemap.json",
-      ],
-      {
-        cwd: ROOT_PATH,
-        windowsHide: true,
-        maxBuffer: 16 * 1024 * 1024,
-      }
+      process.env.ROJO_BIN || "rojo",
+      ["sourcemap", "default.project.json", "--output", "sourcemap.json"],
+      { cwd: ROOT, windowsHide: true }
     );
   } catch (error) {
     throw new Error(
-      `Rojo sourcemap generation failed.\n` +
-      `${error.stderr || error.message}`
+      `Rojo sourcemap generation failed.\n${error.stderr || error.message}`
     );
   }
 }
 
 async function main() {
   const startedAt = performance.now();
-  const files = await walkLuauFiles(BASE_PATH);
-  const project = buildProjectTree(files);
-  const projectContents = JSON.stringify(project, null, 2) + "\n";
+
+  const files = await scan();
   const projectChanged = await writeIfChanged(
-    PROJECT_PATH,
-    projectContents
+    PROJECT_FILE,
+    JSON.stringify(buildProject(files), null, 2) + "\n"
   );
 
-  let sourcemapExists = true;
-
-  try {
-    await fs.access(SOURCEMAP_PATH);
-  } catch (error) {
-    if (error.code === "ENOENT") {
-      sourcemapExists = false;
-    } else {
-      throw error;
-    }
-  }
-
-  if (projectChanged || !sourcemapExists) {
-    await generateSourcemap();
-  }
-
-  const elapsed = (performance.now() - startedAt).toFixed(1);
+  const regenerate = projectChanged || !(await exists(SOURCEMAP_FILE));
+  if (regenerate) await generateSourcemap();
 
   console.log(
-    `✅ Generated project tree in ${elapsed} ms\n` +
-    `  Luau files scanned: ${files.length}\n` +
-    `  default.project.json: ${projectChanged ? "updated" : "unchanged"}\n` +
-    `  sourcemap.json: ${
-      projectChanged || !sourcemapExists ? "regenerated" : "unchanged"
-    }`
+    `✅ Generated project tree in ${(performance.now() - startedAt).toFixed(1)} ms\n` +
+      `  Luau files scanned: ${files.length}\n` +
+      `  default.project.json: ${projectChanged ? "updated" : "unchanged"}\n` +
+      `  sourcemap.json: ${regenerate ? "regenerated" : "unchanged"}`
   );
 }
 
